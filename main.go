@@ -1,115 +1,123 @@
+// k8s-runtime-uploader publishes the files staged under /k8s-runtime to S3.
+//
+// Every file is uploaded as a public-read object with the key
+//
+//	<KUBERNETES_VERSION>/k8s-runtime/<ARCH>/<file name>
+//
+// Required environment:
+//
+//	AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY  credentials for the bucket
+//	AWS_BUCKET_NAME                            destination bucket
+//	AWS_REGION                                 bucket region
+//	KUBERNETES_VERSION                         RKE2 build tag, for example v1.36.6-rke2r1-build20261029
+//	ARCH                                       amd64 or arm64; must match the binaries in /k8s-runtime
 package main
 
 import (
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
 	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
-	"io/fs"
-	"os"
-	"path/filepath"
 )
 
-// Creates a S3 Bucket in the region configured in the shared config
-// or AWS_REGION environment variable.
-//
-// Usage:
-//    go run s3_upload_object.go BUCKET_NAME FILENAME
+const sourceDir = "/k8s-runtime"
+
+var supportedArchs = map[string]bool{"amd64": true, "arm64": true}
+
 func main() {
-	bucket := os.Getenv("AWS_BUCKET_NAME")
-	region := os.Getenv("AWS_REGION")
-	//fmt.Println("AWS_ACCESS_KEY_ID : ", os.Getenv("AWS_ACCESS_KEY_ID"))
-	//fmt.Println("AWS_SECRET_ACCESS_KEY : ", os.Getenv("AWS_SECRET_ACCESS_KEY"))
-	//fmt.Println("AWS_BUCKET_NAME : ", os.Getenv("AWS_BUCKET_NAME"))
-	//fmt.Println("AWS_REGION : ", os.Getenv("AWS_REGION"))
-	//// Initialize a session in us-west-2 that the SDK will use to load
-	//// credentials from the shared credentials file ~/.aws/credentials.
-	k8sVersion := os.Getenv("KUBERNETES_VERSION")
-	sess, err := session.NewSession(&aws.Config{
-		Region: aws.String(region)},
-	)
+	bucket := requireEnv("AWS_BUCKET_NAME")
+	region := requireEnv("AWS_REGION")
+	k8sVersion := requireEnv("KUBERNETES_VERSION")
+	arch := requireEnv("ARCH")
+	requireEnv("AWS_ACCESS_KEY_ID")
+	requireEnv("AWS_SECRET_ACCESS_KEY")
 
-	svc := s3.New(sess)
-	input := &s3.ListObjectsV2Input{
-		Bucket:  aws.String(bucket),
-		MaxKeys: aws.Int64(2),
+	if !supportedArchs[arch] {
+		exitErrorf("ARCH must be amd64 or arm64, got %q", arch)
 	}
+	if !strings.HasPrefix(k8sVersion, "v") {
+		// The object prefix is the tag as published by Rancher, with its leading v.
+		k8sVersion = "v" + k8sVersion
+	}
+	prefix := path.Join(k8sVersion, "k8s-runtime", arch)
 
-	result, err := svc.ListObjectsV2(input)
+	files, err := listFiles(sourceDir)
 	if err != nil {
-		if aerr, ok := err.(awserr.Error); ok {
-			switch aerr.Code() {
-			case s3.ErrCodeNoSuchBucket:
-				fmt.Println(s3.ErrCodeNoSuchBucket, aerr.Error())
-			default:
-				fmt.Println(aerr.Error())
-			}
-		} else {
-			// Print the error, cast err to awserr.Error to get the Code and
-			// Message from an error.
-			fmt.Println(err.Error())
-		}
-		return
+		exitErrorf("Unable to read %s: %v", sourceDir, err)
+	}
+	if len(files) == 0 {
+		exitErrorf("No files found under %s. The image was built without a runtime payload.", sourceDir)
 	}
 
-	fmt.Println(result)
+	sess, err := session.NewSession(&aws.Config{Region: aws.String(region)})
+	if err != nil {
+		exitErrorf("Unable to create AWS session: %v", err)
+	}
 
-	//// Setup the S3 Upload Manager. Also see the SDK doc for the Upload Manager
-	//// for more information on configuring part size, and concurrency.
-	////
-	//// http://docs.aws.amazon.com/sdk-for-go/api/service/s3/s3manager/#NewUploader
+	// Confirm the bucket is reachable with these credentials before uploading
+	// anything, so a bad secret fails fast with a clear message.
+	if _, err := s3.New(sess).HeadBucket(&s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		exitErrorf("Unable to access bucket %q in %s: %v", bucket, region, err)
+	}
+
 	uploader := s3manager.NewUploader(sess)
-
-	// Upload the file's body to S3 bucket as an object with the key being the
-	// same as the filename.
-	dirPath := "/k8s-runtime"
-	err = filepath.Walk(dirPath, func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			fmt.Printf("prevent panic by handling failure accessing a path %q: %v\n", path, err)
-			return err
+	fmt.Printf("Publishing %d objects to s3://%s/%s/\n", len(files), bucket, prefix)
+	for _, local := range files {
+		key := path.Join(prefix, filepath.Base(local))
+		if err := upload(uploader, bucket, key, local); err != nil {
+			exitErrorf("Unable to upload %q to s3://%s/%s: %v", local, bucket, key, err)
 		}
-		if info.IsDir() {
-			fmt.Printf("skipping a dir without errors: %+v \n", info.Name())
-			return nil
-		}
-		fmt.Printf("visited file or dir: %q\n", path)
-		file, err := os.Open(path)
-		if err != nil {
-			exitErrorf("Unable to open file %q, %v", path, err)
-		}
-		defer file.Close()
-		acl := "public-read"
-		newPath := k8sVersion + path
-		fmt.Printf("Uploading file %s to s3 bucket %s \n", newPath, bucket)
-		_, err = uploader.Upload(&s3manager.UploadInput{
-			Bucket: aws.String(bucket),
-
-			// Can also use the `filepath` standard library package to modify the
-			// filename as need for an S3 object key. Such as turning absolute path
-			// to a relative path.
-			Key: aws.String(newPath),
-
-			// The file to be uploaded. io.ReadSeeker is preferred as the Uploader
-			// will be able to optimize memory when uploading large content. io.Reader
-			// is supported, but will require buffering of the reader's bytes for
-			// each part.
-			Body: file,
-			ACL:  &acl,
-		})
-		if err != nil {
-			// Print the error and exit.
-			exitErrorf("Unable to upload %q to %q, %v", path, bucket, err)
-		}
-
-		fmt.Printf("Successfully uploaded %q to %q\n", path, bucket)
-		return nil
-	})
-	if err != nil {
-		fmt.Printf("error walking the path %q: %v\n", dirPath, err)
-		return
+		fmt.Printf("uploaded s3://%s/%s\n", bucket, key)
 	}
+	fmt.Printf("Published %s runtime for %s to s3://%s/%s/\n", arch, k8sVersion, bucket, prefix)
+}
+
+// listFiles returns the regular files directly under dir, sorted by name.
+// Subdirectories are rejected: the publish layout is flat.
+func listFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			return nil, fmt.Errorf("unexpected directory %q; the publish layout must be flat", e.Name())
+		}
+		files = append(files, filepath.Join(dir, e.Name()))
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func upload(uploader *s3manager.Uploader, bucket, key, local string) error {
+	f, err := os.Open(local)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = uploader.Upload(&s3manager.UploadInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+		Body:   f,
+		ACL:    aws.String("public-read"),
+	})
+	return err
+}
+
+func requireEnv(name string) string {
+	v := os.Getenv(name)
+	if v == "" {
+		exitErrorf("%s is not set", name)
+	}
+	return v
 }
 
 func exitErrorf(msg string, args ...interface{}) {
