@@ -28,18 +28,24 @@ FROM rancher/hardened-crictl:${CRICTL_VERSION} AS crictl
 FROM rancher/hardened-runc:${RUNC_VERSION} AS runc
 
 FROM golang:1.22-bookworm AS builder
+# TARGETARCH is set automatically by BuildKit from --platform. The legacy
+# builder leaves it empty, so ARCH falls back to it and the caller passes
+# --build-arg ARCH=<arch> explicitly. When both are present they must agree,
+# so a mismatched --platform fails before anything is packaged.
 ARG TARGETARCH
-# Optional cross-check: when the caller passes ARCH it must match the platform
-# the image is being built for, so a mismatched --platform fails early.
-ARG ARCH
+ARG ARCH=${TARGETARCH}
 
 WORKDIR /workspace
 
 RUN set -eu \
-    && test -n "${TARGETARCH}" \
-    && if [ -n "${ARCH:-}" ] && [ "${ARCH}" != "${TARGETARCH}" ]; then \
+    && if [ -z "${ARCH:-}" ]; then \
+         echo "ARCH is empty: pass --build-arg ARCH=amd64|arm64 (or build with BuildKit and --platform)" >&2; exit 1; \
+       fi \
+    && case "${ARCH}" in amd64|arm64) ;; *) echo "unsupported ARCH=${ARCH}" >&2; exit 1 ;; esac \
+    && if [ -n "${TARGETARCH:-}" ] && [ "${ARCH}" != "${TARGETARCH}" ]; then \
          echo "ARCH=${ARCH} does not match --platform arch ${TARGETARCH}" >&2; exit 1; \
-       fi
+       fi \
+    && echo "building runtime bundle for ${ARCH}"
 
 # Stage the runtime in the layout the containerd Ansible role unpacks into
 # /usr/local, so the tarball carries a bin/ prefix.
@@ -55,10 +61,10 @@ COPY containerd.service /publish/containerd.service
 
 RUN set -eu \
     && cd /stage/containerd \
-    && tar -czf "/publish/containerd-linux-${TARGETARCH}.tar.gz" bin \
+    && tar -czf "/publish/containerd-linux-${ARCH}.tar.gz" bin \
     && cd /publish \
     && chmod 0755 runc crictl \
-    && for f in "containerd-linux-${TARGETARCH}.tar.gz" containerd.service runc crictl; do \
+    && for f in "containerd-linux-${ARCH}.tar.gz" containerd.service runc crictl; do \
          sha256sum "${f}" > "${f}.sha256sum"; \
        done \
     && ls -l /publish \
@@ -69,7 +75,7 @@ RUN set -eu \
 COPY go.mod go.sum ./
 RUN go mod download
 COPY main.go .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -a -o k8s-runtime-uploader main.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build -a -o k8s-runtime-uploader main.go
 
 FROM gcr.io/distroless/static:latest
 WORKDIR /
